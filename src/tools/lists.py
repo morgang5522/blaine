@@ -1,9 +1,17 @@
 import logging
+import re
 from typing import Dict, Any
 from src.tools.base import BaseTool
 from src.memory import memory_manager
 
 logger = logging.getLogger("blaine.tools.lists")
+
+
+def normalize_list_name(name: str) -> str:
+    """'Shopping List', 'shopping list' and 'shopping' are the same list; models vary in which they send."""
+    name = re.sub(r"\s+", " ", (name or "").strip().lower())
+    name = re.sub(r"[\s_-]*list$", "", name).strip()
+    return name or "todo"
 
 class ManageListTool(BaseTool):
     @property
@@ -44,7 +52,7 @@ class ManageListTool(BaseTool):
     async def execute(self, **kwargs) -> Dict[str, Any]:
         user_id = kwargs.get("user_id", 0)
         action = kwargs.get("action", "view").lower()
-        list_name = kwargs.get("list_name", "todo").lower()
+        list_name = normalize_list_name(kwargs.get("list_name", "todo"))
         item = kwargs.get("item", "")
 
         if action == "add" and item:

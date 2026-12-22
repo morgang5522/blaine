@@ -118,6 +118,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     reply_text = ai_response.get("reply_text", "")
     tool_calls = ai_response.get("tool_calls", [])
+    tools_executed = ai_response.get("tools_executed", False)
 
     if reply_text and reply_text.strip():
         formatted_reply = format_telegram_html(reply_text)
@@ -152,8 +153,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             # Synchronous tools are executed inline by ai_engine for 2nd-turn synthesis.
-            # If reply_text was empty (e.g. engine running in fallback rule mode), run tool directly.
-            if not reply_text:
+            # Only the fallback rule engine leaves them unrun; running them again here would
+            # repeat side effects such as scheduling the same reminder twice.
+            if not reply_text and not tools_executed:
                 res = await tool_registry.execute_tool(tool_name, args)
                 msg = res.get("message") or res.get("summary", "")
                 if msg:
