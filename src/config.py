@@ -18,11 +18,33 @@ class Settings:
         int(uid.strip()) for uid in os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",") if uid.strip().isdigit()
     ]
 
-    # AI / LLM Engine (Gemini API & DigitalOcean Inference)
-    LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini")
+    # AI / LLM Engine
+    # LLM_PROVIDER: "gemini" (Google API) or "lmstudio" (any OpenAI-compatible server, e.g. LM Studio on the home Mac)
+    LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+    # Optional second provider tried when the first one fails ("gemini" or empty for none)
+    LLM_FALLBACK_PROVIDER: str = os.getenv("LLM_FALLBACK_PROVIDER", "").strip().lower()
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL_NAME: str = os.getenv("GEMINI_MODEL_NAME", "gemini-3.1-flash-lite")
     MAX_CHAT_HISTORY_TURNS: int = int(os.getenv("MAX_CHAT_HISTORY_TURNS", "4")) # Only send last 4 turns to AI
+
+    # Local model (LM Studio's OpenAI-compatible server). From inside Docker on a Mac, use
+    # http://host.docker.internal:1234/v1 to reach LM Studio running on the host.
+    LLM_BASE_URL: str = os.getenv("LLM_BASE_URL", "http://localhost:1234/v1")
+    LLM_MODEL: str = os.getenv("LLM_MODEL", "google/gemma-4-e4b-qat")
+    LLM_API_KEY: str = os.getenv("LLM_API_KEY", "lm-studio")  # LM Studio ignores it unless auth is enabled
+    LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.6"))
+    # Thinking tokens count towards this, so leave room for them
+    LLM_MAX_TOKENS: int = int(os.getenv("LLM_MAX_TOKENS", "4096"))
+    LLM_TIMEOUT_SECONDS: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
+    LLM_MAX_TOOL_ROUNDS: int = int(os.getenv("LLM_MAX_TOOL_ROUNDS", "4"))
+    # Retry (with thinking on) when a reply claims an action but no tool was called
+    LLM_ACTION_GUARD: bool = os.getenv("LLM_ACTION_GUARD", "true").strip().lower() in ("1", "true", "yes", "on")
+    # Thinking per channel: slower but more accurate. Voice is latency-sensitive, so off by default.
+    LLM_THINKING_TELEGRAM: bool = os.getenv("LLM_THINKING_TELEGRAM", "true").strip().lower() in ("1", "true", "yes", "on")
+    LLM_THINKING_VOICE: bool = os.getenv("LLM_THINKING_VOICE", "false").strip().lower() in ("1", "true", "yes", "on")
+
+    def thinking_enabled(self, channel: str) -> bool:
+        return bool(getattr(self, f"LLM_THINKING_{channel.upper()}", False))
 
     # Storage Paths & SQLite Database
     SCRATCH_DIR: str = os.getenv("SCRATCH_DIR", _default_dir("/var/blaine/scratch", "data/scratch"))

@@ -69,6 +69,41 @@ Open Telegram, search for your bot username, and type `/start`!
 
 ---
 
+## 🖥️ Using a Local Model (LM Studio)
+
+Blaine can run on a model on your own Mac instead of Gemini, through LM Studio's OpenAI-compatible server. Nothing leaves your network except Telegram itself and the web search and weather tools.
+
+1. In LM Studio, download a model that supports tool use, then start the server and load it. `google/gemma-4-e4b-qat` is the smallest tested model: it needs about 6.5GB at 8K context, so it fits a 16GB Mac with room for macOS and voice. `google/gemma-4-26b-a4b-qat` is better at open-ended chat if you have 32GB+.
+   ```bash
+   lms server start
+   lms get google/gemma-4-e4b-qat
+   lms load google/gemma-4-e4b-qat --context-length 8192 -y
+   ```
+   Blaine's system prompt and tool definitions take about 2.6K tokens, so 8K context covers them plus recent history and a search result.
+2. Set these in `.env`:
+   ```ini
+   LLM_PROVIDER="lmstudio"
+   LLM_MODEL="google/gemma-4-e4b-qat"
+   LLM_BASE_URL="http://host.docker.internal:1234/v1"  # http://localhost:1234/v1 if not using Docker
+   LLM_FALLBACK_PROVIDER=""                            # or "gemini" to fall back when the Mac is unreachable
+   ```
+3. Check the model handles Blaine's tools before switching over. The eval runs real requests (reminders, timezones, memory, lists, search) through Blaine's engine against a throwaway database:
+   ```bash
+   python scripts/eval_local_model.py --model google/gemma-4-e4b-qat --repeat 5
+   ```
+
+Thinking (`LLM_THINKING_TELEGRAM`, `LLM_THINKING_VOICE`) makes the model reason before answering: more accurate, a few seconds slower. Blaine keeps the system prompt identical between messages and sends the time and reminders with each message instead, so LM Studio can reuse its cached work on the prompt and tool definitions; this cut time to first word from ~2.9s to ~0.3s in testing.
+
+**Guards for small models.** Small models are fast but slip in predictable ways, so Blaine checks their work rather than trusting it:
+- **Time arithmetic is done in code.** The model passes "in 45 minutes" as `duration_minutes`, "9am tomorrow" as a local clock time, and "push it back an hour" as `shift_minutes`. Blaine converts these using the user's saved timezone, including daylight saving.
+- **Claims are checked against tool calls.** If a reply says something was set, saved, added or moved but no tool did it (or only a read-only one ran), Blaine retries once with thinking on.
+- **Failed tool calls get one more try.** If a tool returns an error and the model hands the problem to the user, Blaine retries once with thinking on. Tool errors say how to fix the call, e.g. by listing reminder IDs.
+- **Loose descriptions still match.** "The dentist reminder" finds "Dentist appointment", and an ambiguous description matches nothing rather than the wrong reminder.
+
+With these guards, `gemma-4-e4b-qat` with thinking off passed 60/60 eval runs at a median of 1.3s (27/36 before the guards). Retries happened on about 1 in 12 messages, taking 4–12s each. Turn the claim and error retries off with `LLM_ACTION_GUARD="false"`.
+
+---
+
 ## ☁️ Option B: 1-Click Automated Terraform Deployment (DigitalOcean)
 
 Terraform fully provisions the 2 vCPU / 4GB RAM Droplet, generates a secure SSH key pair, sets up a non-root system user (`blaine`), clones your repository over HTTPS, configures `.env`, builds Docker containers, and launches the entire stack automatically on boot.

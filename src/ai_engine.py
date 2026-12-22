@@ -1,6 +1,7 @@
+import asyncio
 import datetime
 import logging
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from src.config import settings
 from src.tools.registry import tool_registry
 from src.memory import memory_manager
@@ -17,7 +18,11 @@ Behavior & Tone:
 Instructions:
 - Maintain full context across turns. Resolve pronouns and implicit references using preceding conversation history.
 - Contextual Queries: When executing search tools, construct explicit queries integrating subjects from prior turns.
-- Time Context & Reminders: Use the Current System Date & Time and User's Local Time context. Reminders must ALWAYS be stored in UTC ('YYYY-MM-DD HH:MM:SS'). However, interpret user relative or local time expressions (e.g. '9am tomorrow', 'at 15:00', 'tonight at 8') using the User's Local Timezone if specified, converting them into target UTC timestamps before calling schedule_reminder or amend_reminder tools.
+- Time Context & Reminders: Use the Current System Date & Time and User's Local Time context provided with the conversation. Never do timezone arithmetic yourself:
+  - Relative times ('in 45 minutes', 'in 2 hours'): pass duration_minutes.
+  - Clock times or dates ('9am tomorrow', 'at 15:00', 'tonight at 8'): pass local_time as 'YYYY-MM-DD HH:MM' in the user's LOCAL time, using their local date. Blaine converts to UTC.
+  - Moving a reminder ('push it back an hour', '30 minutes earlier'): pass shift_minutes to amend_reminder.
+- Actions need tool calls: never say you set, saved, added, cancelled, changed or will remember something unless you called the tool that does it in this turn.
 - Selective Long-Term Memory (CRITICAL):
   - Evaluate messages for durable, long-term significance before saving.
   - DO SAVE: Permanent user details, explicit preferences, communication style, tech stack/roles, or persistent operational modes (e.g., "You're in dev mode by the way", "My name is Morgan", "I prefer concise bullet points").
@@ -27,12 +32,21 @@ Instructions:
 
 
 
+LOCAL_PROVIDERS = {"lmstudio", "local", "openai"}
+
+
 class BlaineAIEngine:
     def __init__(self):
         self.api_key = settings.GEMINI_API_KEY
         self.model_name = settings.GEMINI_MODEL_NAME
-        self.client = None
-        self._init_client()
+        self.client = None  # Gemini client
+        self.local = None   # OpenAI-compatible provider (LM Studio)
+
+        providers = [settings.LLM_PROVIDER, settings.LLM_FALLBACK_PROVIDER]
+        if "gemini" in providers:
+            self._init_client()
+        if any(p in LOCAL_PROVIDERS for p in providers):
+            self._init_local()
 
     def _init_client(self):
         try:
@@ -41,14 +55,40 @@ class BlaineAIEngine:
                 self.client = genai.Client(api_key=self.api_key)
                 logger.info(f"Initialized Gemini Client with model '{self.model_name}'")
             else:
-                logger.warning("GEMINI_API_KEY missing. AI Engine running in rule-based fallback mode.")
+                logger.warning("GEMINI_API_KEY missing. Gemini provider unavailable.")
         except ImportError:
             logger.warning("google-genai SDK not installed.")
+
+    def _init_local(self):
+        try:
+            from src.llm.openai_compat import OpenAICompatibleProvider
+            self.local = OpenAICompatibleProvider(
+                base_url=settings.LLM_BASE_URL,
+                model=settings.LLM_MODEL,
+                api_key=settings.LLM_API_KEY,
+                temperature=settings.LLM_TEMPERATURE,
+                max_tokens=settings.LLM_MAX_TOKENS,
+                timeout=settings.LLM_TIMEOUT_SECONDS,
+                max_tool_rounds=settings.LLM_MAX_TOOL_ROUNDS,
+                action_guard=settings.LLM_ACTION_GUARD,
+            )
+            logger.info(f"Initialized local model '{settings.LLM_MODEL}' at {settings.LLM_BASE_URL}")
+        except ImportError:
+            logger.warning("openai SDK not installed. Local provider unavailable.")
+
+    def _provider_order(self) -> List[str]:
+        order = []
+        for p in (settings.LLM_PROVIDER, settings.LLM_FALLBACK_PROVIDER):
+            name = "local" if p in LOCAL_PROVIDERS else p
+            if name and name not in order:
+                order.append(name)
+        return order
 
     async def parse_and_respond(
         self,
         user_message: str,
-        user_id: int = 0
+        user_id: int = 0,
+        channel: str = "telegram",
     ) -> Dict[str, Any]:
         """
         Parses user input, retrieves chat history & memory facts, queries model, and saves turn to memory.
@@ -59,9 +99,15 @@ class BlaineAIEngine:
         chat_history = memory_manager.get_chat_history(user_id)
         memory_summary = memory_manager.get_user_facts_summary(user_id)
 
-        if self.client:
-            result = await self._process_with_gemini(user_message, user_id, chat_history, memory_summary)
-        else:
+        result: Optional[Dict[str, Any]] = None
+        for provider in self._provider_order():
+            if provider == "local" and self.local:
+                result = await self._process_with_local(user_message, user_id, chat_history, memory_summary, channel)
+            elif provider == "gemini" and self.client:
+                result = await self._process_with_gemini(user_message, user_id, chat_history, memory_summary)
+            if result is not None:
+                break
+        if result is None:
             result = await self._fallback_rule_engine(user_message, memory_summary)
 
         reply_text = result.get("reply_text", "")
@@ -75,13 +121,74 @@ class BlaineAIEngine:
 
         return result
 
+    async def _process_with_local(
+        self,
+        user_message: str,
+        user_id: int,
+        chat_history: List[Dict[str, str]],
+        memory_summary: str,
+        channel: str = "telegram",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Local model path. The system prompt holds only stable text, and the per-message context
+        (time, reminders) rides on the latest user message, so LM Studio can reuse its cached work
+        on the system prompt and tool definitions from one request to the next.
+        Returns None on failure so the next provider can be tried.
+        """
+        try:
+            system_prompt = self._build_stable_prompt(memory_summary)
+            context = self._build_context_block(user_id)
+            messages = self._collate_history_openai(user_message, chat_history, context)
+            reply_text, tool_calls = await self.local.respond(
+                system_prompt=system_prompt,
+                messages=messages,
+                tool_schemas=tool_registry.get_tool_schemas(),
+                execute_tool=tool_registry.execute_tool,
+                user_id=user_id,
+                thinking=settings.thinking_enabled(channel),
+            )
+            if not reply_text and not tool_calls:
+                reply_text = "I'm on it."
+            return {"reply_text": reply_text, "tool_calls": tool_calls, "tools_executed": True}
+        except Exception as e:
+            logger.exception(f"Local model call failed: {e}")
+            return None
+
+    def _collate_history_openai(
+        self,
+        user_message: str,
+        chat_history: List[Dict[str, str]],
+        context: str,
+    ) -> List[Dict[str, str]]:
+        """Builds alternating user/assistant messages, ending with the user's message plus context."""
+        max_msgs = max(1, settings.MAX_CHAT_HISTORY_TURNS * 2)
+        past_history = chat_history[:-1][-max_msgs:] if len(chat_history) > 1 else []
+
+        messages: List[Dict[str, str]] = []
+        for msg in past_history:
+            role = "user" if msg["role"] == "user" else "assistant"
+            if messages and messages[-1]["role"] == role:
+                messages[-1]["content"] += "\n\n" + msg["content"]
+            else:
+                messages.append({"role": role, "content": msg["content"]})
+        if messages and messages[0]["role"] == "assistant":
+            messages.pop(0)
+
+        latest = f"<context>\n{context}\n</context>\n\n{user_message}"
+        if messages and messages[-1]["role"] == "user":
+            messages[-1]["content"] += "\n\n" + latest
+        else:
+            messages.append({"role": "user", "content": latest})
+        return messages
+
     async def _process_with_gemini(
         self,
         user_message: str,
         user_id: int,
         chat_history: List[Dict[str, str]],
         memory_summary: str
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
+        """Gemini path. Returns None on failure so the next provider can be tried."""
         try:
             from google.genai import types
 
@@ -105,7 +212,9 @@ class BlaineAIEngine:
 
             contents = self._collate_history(user_message, chat_history)
 
-            response = self.client.models.generate_content(
+            # The Gemini SDK call is synchronous; run it in a thread so the bot's event loop isn't blocked.
+            response = await asyncio.to_thread(
+                self.client.models.generate_content,
                 model=self.model_name,
                 contents=contents,
                 config=config
@@ -113,17 +222,29 @@ class BlaineAIEngine:
 
             reply_text, tool_calls = await self._execute_tools_and_synthesize(response, contents, config, user_id, user_message)
 
-            return {"reply_text": reply_text, "tool_calls": tool_calls}
+            # Synchronous tools already ran inline above; only archive_media is left for the bot.
+            return {"reply_text": reply_text, "tool_calls": tool_calls, "tools_executed": True}
 
         except Exception as e:
             logger.exception(f"Gemini API call error: {e}")
-            return await self._fallback_rule_engine(user_message, memory_summary)
+            return None
 
     def _build_system_prompt(self, user_id: int, memory_summary: str) -> str:
+        """Full system prompt for Gemini: stable instructions followed by the per-message context."""
+        return self._build_stable_prompt(memory_summary) + "\n\n" + self._build_context_block(user_id)
+
+    def _build_stable_prompt(self, memory_summary: str) -> str:
+        """Instructions and saved memory: unchanged from message to message unless a memory changes."""
         system_instruction = BLAINE_SYSTEM_PROMPT
+        if memory_summary and memory_summary != "No prior saved preferences.":
+            system_instruction += f"\n\nUser Profile & Memory Context (CRITICAL: Dynamically adapt your speaking tone, persona, vocabulary, conciseness, and greeting to honor these saved facts and preferences):\n{memory_summary}"
+        return system_instruction
+
+    def _build_context_block(self, user_id: int) -> str:
+        """Current time and pending reminders: changes with every message."""
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         time_str = now_utc.strftime("%A, %Y-%m-%d %H:%M:%S UTC")
-        system_instruction += f"\n\nCurrent System Date & Time:\n- Current UTC Time: {time_str}"
+        system_instruction = f"Current System Date & Time:\n- Current UTC Time: {time_str}"
 
         user_tz_res = memory_manager.get_user_timezone(user_id)
         if user_tz_res and isinstance(user_tz_res, tuple) and len(user_tz_res) == 2:
@@ -132,10 +253,7 @@ class BlaineAIEngine:
             local_time_str = now_local.strftime("%A, %Y-%m-%d %H:%M:%S")
             system_instruction += f"\n- User's Local Time: {local_time_str} ({user_tz_name})"
         else:
-            system_instruction += "\n- User's Local Timezone: Not set in memory (Defaulting to UTC)."
-
-        if memory_summary and memory_summary != "No prior saved preferences.":
-            system_instruction += f"\n\nUser Profile & Memory Context (CRITICAL: Dynamically adapt your speaking tone, persona, vocabulary, conciseness, and greeting to honor these saved facts and preferences):\n{memory_summary}"
+            system_instruction += "\n- User's Local Timezone: unknown, so treat their local time as UTC. Don't ask about it; just get on with the request."
 
         active_reminders = memory_manager.get_active_reminders(user_id)
         if active_reminders:
@@ -238,7 +356,8 @@ class BlaineAIEngine:
                     contents.append(response.candidates[0].content)
                     contents.append(types.Content(role="user", parts=function_response_parts))
 
-                    second_response = self.client.models.generate_content(
+                    second_response = await asyncio.to_thread(
+                        self.client.models.generate_content,
                         model=self.model_name,
                         contents=contents,
                         config=config
